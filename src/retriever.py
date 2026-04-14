@@ -22,16 +22,46 @@ from src.embedder import CachedEmbedder
 from src.config import RAGConfig
 from src.index_builder import preprocess_for_bm25
 
+import torch
+from transformers import AutoModel, AutoProcessor
+
 
 # -------------------------- Embedder cache ------------------------------
 
 _EMBED_CACHE: Dict[str, CachedEmbedder] = {}
+_SIGLIP_CACHE: Dict[Tuple[str, str], Tuple[Any, Any]] = {}
 
 def _get_embedder(model_name: str) -> CachedEmbedder:
     if model_name not in _EMBED_CACHE:
         # Use the cached embedding model to avoid reloading it on every call
         _EMBED_CACHE[model_name] = CachedEmbedder(model_name)
     return _EMBED_CACHE[model_name]
+
+
+def _resolve_torch_device(requested_device: Optional[str]) -> str:
+    if requested_device:
+        return requested_device
+    if torch.cuda.is_available():
+        return "cuda"
+    if getattr(torch.backends, "mps", None) and torch.backends.mps.is_available():
+        return "mps"
+    return "cpu"
+
+
+def _get_siglip_bundle(model_ref: str, requested_device: Optional[str]) -> Tuple[Any, Any, str]:
+    """
+    Returns cached (processor, model, device) for SigLIP text encoding.
+    """
+    device = _resolve_torch_device(requested_device)
+    cache_key = (model_ref, device)
+    if cache_key not in _SIGLIP_CACHE:
+        processor = AutoProcessor.from_pretrained(model_ref)
+        model = AutoModel.from_pretrained(model_ref)
+        model.eval()
+        model.to(device)
+        _SIGLIP_CACHE[cache_key] = (processor, model)
+    processor, model = _SIGLIP_CACHE[cache_key]
+    return processor, model, device
 
 
 # -------------------------- Read artifacts -------------------------------
@@ -51,6 +81,30 @@ def load_artifacts(artifacts_dir: os.PathLike, index_prefix: str) -> Tuple[faiss
     metadata = pickle.load(open(artifacts_dir / f"{index_prefix}_meta.pkl", "rb"))
 
     return faiss_index, bm25_index, chunks, sources, metadata
+
+
+def load_visual_artifacts(
+    artifacts_dir: os.PathLike,
+    index_prefix: str,
+) -> Optional[Tuple[faiss.Index, List[Dict[str, Any]], str]]:
+    """
+    Loads optional visual artifacts:
+      - FAISS index: {index_prefix}_visual.faiss
+      - metadata:    {index_prefix}_visual_meta.pkl
+    """
+    artifacts_dir = pathlib.Path(artifacts_dir)
+    faiss_path = artifacts_dir / f"{index_prefix}_visual.faiss"
+    meta_path = artifacts_dir / f"{index_prefix}_visual_meta.pkl"
+    if not faiss_path.exists() or not meta_path.exists():
+        return None
+
+    visual_index = faiss.read_index(str(faiss_path))
+    payload = pickle.load(open(meta_path, "rb"))
+    rows = payload.get("rows", [])
+    model_id = payload.get("model_id")
+    if not model_id:
+        raise ValueError(f"Visual metadata missing model_id: {meta_path}")
+    return visual_index, rows, model_id
 
 
 # -------------------------- Helper to get page nums for chunks -------------------------------
@@ -158,6 +212,72 @@ class BM25Retriever(Retriever):
         scores = {int(idx): float(score) for idx, score in zip(top_k_indices, top_scores)}
 
         return scores
+
+
+class SigLIPVisualRetriever(Retriever):
+    name = "visual"
+
+    def __init__(
+        self,
+        index: faiss.Index,
+        rows: List[Dict[str, Any]],
+        model_ref: str,
+        *,
+        device: Optional[str] = None,
+    ):
+        """
+        Image retriever:
+        text query -> SigLIP text embedding -> visual FAISS rows -> chunk scores.
+        """
+
+        self.index = index
+        self.rows = rows
+        self._torch = torch
+        self.processor, self.model, self.device = _get_siglip_bundle(model_ref, device)
+
+    def _encode_query(self, query: str) -> np.ndarray:
+        inputs = self.processor(
+            text=[query],
+            return_tensors="pt",
+            padding=True,
+            truncation=True,
+        )
+        inputs = {k: v.to(self.device) for k, v in inputs.items()}
+        with self._torch.no_grad():
+            out = self.model.get_text_features(**inputs)
+            emb = out.pooler_output if hasattr(out, "pooler_output") else out[0]
+            emb = emb.float()
+            emb = emb / emb.norm(dim=-1, keepdim=True).clamp(min=1e-12)
+        return emb.cpu().numpy().astype(np.float32)
+
+    def get_scores(self, query: str, pool_size: int, chunks: List[str]) -> Dict[int, float]:
+        if self.index.ntotal <= 0 or pool_size <= 0:
+            return {}
+
+        q_vec = self._encode_query(query)
+        if q_vec.shape[1] != self.index.d:
+            raise ValueError(
+                f"Visual embedding dim mismatch: index={self.index.d} vs query={q_vec.shape[1]}"
+            )
+
+        k = min(pool_size, self.index.ntotal)
+        sims, indices = self.index.search(q_vec, k)
+
+        chunk_scores: Dict[int, float] = {}
+        for row_idx, sim in zip(indices[0], sims[0]):
+            rid = int(row_idx)
+            if rid < 0 or rid >= len(self.rows):
+                continue
+            row = self.rows[rid]
+            chunk_ids = row.get("chunk_ids")
+            if not chunk_ids:
+                continue
+            for cid_raw in chunk_ids:
+                cid = int(cid_raw)
+                if 0 <= cid < len(chunks):
+                    # keep best row score per chunk.
+                    chunk_scores[cid] = max(chunk_scores.get(cid, float("-inf")), float(sim))
+        return chunk_scores
 
 
 class IndexKeywordRetriever(Retriever):

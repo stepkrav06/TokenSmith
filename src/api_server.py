@@ -35,7 +35,16 @@ from src.feedback_store import (
 )
 from src.instrumentation.logging import get_logger
 from src.ranking.ranker import EnsembleRanker
-from src.retriever import filter_retrieved_chunks, BM25Retriever, FAISSRetriever, IndexKeywordRetriever, get_page_numbers, load_artifacts
+from src.retriever import (
+    filter_retrieved_chunks,
+    BM25Retriever,
+    FAISSRetriever,
+    SigLIPVisualRetriever,
+    IndexKeywordRetriever,
+    get_page_numbers,
+    load_artifacts,
+    load_visual_artifacts,
+)
 from src.user_feedback_model import TopicExtractor, estimate_difficulty
 
 # Constants
@@ -195,6 +204,21 @@ async def lifespan(app: FastAPI):
             FAISSRetriever(faiss_index, _config.embed_model),
             BM25Retriever(bm25_index),
         ]
+
+        if _config.ranker_weights.get("visual", 0) > 0:
+            visual_loaded = load_visual_artifacts(artifacts_dir=artifacts_dir, index_prefix=INDEX_PREFIX)
+            if visual_loaded is None:
+                print("Warning: visual retriever weight > 0 but visual artifacts are missing; skipping visual retriever.")
+            else:
+                v_index, v_rows, v_model = visual_loaded
+                _retrievers.append(
+                    SigLIPVisualRetriever(
+                        v_index,
+                        v_rows,
+                        model_ref=v_model,
+                        device=getattr(_config, "siglip_device", None),
+                    )
+                )
         
         # Add index keyword retriever if weight > 0
         if _config.ranker_weights.get("index_keywords", 0) > 0:

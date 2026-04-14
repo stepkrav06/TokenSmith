@@ -23,9 +23,11 @@ from src.retriever import (
     filter_retrieved_chunks, 
     BM25Retriever, 
     FAISSRetriever, 
+    SigLIPVisualRetriever,
     IndexKeywordRetriever, 
     get_page_numbers, 
-    load_artifacts
+    load_artifacts,
+    load_visual_artifacts,
 )
 from src.ranking.reranker import rerank
 
@@ -191,6 +193,7 @@ def get_answer(
                     "index_rank": index_ranks.get(idx, 0),
                 })
 
+        
         # Step 3: Final re-ranking
         ranked_chunks = rerank(question, ranked_chunks, mode=cfg.rerank_mode, top_n=cfg.rerank_top_k)
         # print("Reranked Chunks", type(ranked_chunks), len(ranked_chunks), type(ranked_chunks[0]) if ranked_chunks else "No chunks")
@@ -293,6 +296,20 @@ def run_chat_session(args: argparse.Namespace, cfg: RAGConfig):
         faiss_idx, bm25_idx, chunks, sources, meta = load_artifacts(artifacts_dir, args.index_prefix)
         print(f"Loaded {len(chunks)} chunks and {len(sources)} sources from artifacts.")
         retrievers = [FAISSRetriever(faiss_idx, cfg.embed_model), BM25Retriever(bm25_idx)]
+        if cfg.ranker_weights.get("visual", 0) > 0:
+            visual_loaded = load_visual_artifacts(artifacts_dir, args.index_prefix)
+            if visual_loaded is None:
+                print("Warning: visual retriever weight > 0 but no visual artifacts found; skipping visual retriever.")
+            else:
+                v_index, v_rows, v_model = visual_loaded
+                retrievers.append(
+                    SigLIPVisualRetriever(
+                        v_index,
+                        v_rows,
+                        model_ref=v_model,
+                        device=getattr(cfg, "siglip_device", None),
+                    )
+                )
         if cfg.ranker_weights.get("index_keywords", 0) > 0:
             retrievers.append(IndexKeywordRetriever(cfg.extracted_index_path, cfg.page_to_chunk_map_path))
         
