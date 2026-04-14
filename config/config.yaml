@@ -18,3 +18,9 @@ use_double_prompt: false
 enable_history: true
 max_history_turns: 3
 enable_topic_extraction: true
+build_siglip_visual_index: true
+siglip_model: "models/siglip2-base-patch16-224"
+siglip_batch_size: 8
+siglip_device: null
+min_image_width: 48
+min_image_height: 48

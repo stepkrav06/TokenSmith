@@ -57,6 +57,14 @@ class RAGConfig:
     # user feedback modeling
     enable_topic_extraction: bool = False
 
+    # SigLIP visual index (Method 1) — built during index mode when enabled
+    build_siglip_visual_index: bool = False
+    siglip_model: str = "models/siglip2-base-patch16-224"
+    siglip_batch_size: int = 8
+    siglip_device: str | None = None  # None = auto (cuda / mps / cpu)
+    min_image_width: int | None = None
+    min_image_height: int | None = None
+
     # ---------- factory + validation ----------
     @classmethod
     def from_yaml(cls, path: os.PathLike) -> RAGConfig:

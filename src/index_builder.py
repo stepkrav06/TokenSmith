@@ -8,11 +8,12 @@ Entry point (called by main.py):
 """
 
 import os
+import sys
 import pickle
 import pathlib
 import re
 import json
-from typing import List, Dict
+from typing import List, Dict, Optional
 
 import faiss
 from rank_bm25 import BM25Okapi
@@ -20,6 +21,16 @@ from src.embedder import SentenceTransformer
 
 from src.preprocessing.chunking import DocumentChunker, ChunkConfig
 from src.preprocessing.extraction import extract_sections_from_markdown
+from src.preprocessing.placeholders import (
+    find_placeholder_ids,
+    validate_placeholder_chunk_map,
+    images_manifest_path_for_markdown,
+    load_images_manifest,
+)
+from src.preprocessing.siglip_visual_index import (
+    DEFAULT_SIGLIP_MODEL_PATH,
+    run_siglip_visual_indexing,
+)
 
 # ----- runtime parallelism knobs (avoid oversubscription) -----
 os.environ["TOKENIZERS_PARALLELISM"] = "false"
@@ -43,7 +54,11 @@ def build_index(
     artifacts_dir: os.PathLike,
     index_prefix: str,
     use_multiprocessing: bool = False,
-    use_headings: bool = False
+    use_headings: bool = False,
+    build_siglip_visual_index: bool = False,
+    siglip_model: str = DEFAULT_SIGLIP_MODEL_PATH,
+    siglip_batch_size: int = 8,
+    siglip_device: Optional[str] = None,
 ) -> None:
     """
     Extract sections, chunk, embed, and build both FAISS and BM25 indexes.
@@ -54,15 +69,31 @@ def build_index(
         - {prefix}_chunks.pkl
         - {prefix}_sources.pkl
         - {prefix}_meta.pkl
+        - {prefix}_chunk_placeholders.json (when markdown contains IMAGE_PLACEHOLDER_*)
+        - {prefix}_visual.faiss, {prefix}_visual_meta.pkl (optional SigLIP image index)
     """
     all_chunks: List[str] = []
     sources: List[str] = []
     metadata: List[Dict] = []
+    chunk_id_to_placeholders: Dict[int, List[int]] = {}
+
+    print(
+        "[build_index] Step 1/6: Loading image manifest (if any) and extracting sections from markdown...",
+        flush=True,
+    )
+    manifest = load_images_manifest(images_manifest_path_for_markdown(markdown_file))
+    manifest_placeholder_ids = (
+        {int(k) for k in manifest.get("placeholders", {})} if manifest else set()
+    )
 
     # Extract sections from markdown. Exclude some with certain keywords.
     sections = extract_sections_from_markdown(
         markdown_file,
         exclusion_keywords=DEFAULT_EXCLUSION_KEYWORDS
+    )
+    print(
+        f"[build_index] Step 2/6: Chunking {len(sections)} section(s) and building metadata...",
+        flush=True,
     )
 
     page_to_chunk_ids = {}
@@ -136,6 +167,11 @@ def build_index(
             if c["heading"] == "Introduction":
                 continue
             
+            chunk_id = total_chunks + sub_chunk_id
+            ph_ids = find_placeholder_ids(clean_chunk)
+            if ph_ids:
+                chunk_id_to_placeholders[chunk_id] = ph_ids
+
             # Prepare metadata
             meta = {
                 "filename": markdown_file,
@@ -146,7 +182,8 @@ def build_index(
                 "section_path": full_section_path,
                 "text_preview": clean_chunk[:100],
                 "page_numbers": sorted(list(chunk_pages)),
-                "chunk_id": total_chunks + sub_chunk_id
+                "chunk_id": chunk_id,
+                "placeholder_ids": ph_ids,
             }
 
             # Prepare chunk with prefix
@@ -164,6 +201,39 @@ def build_index(
 
         total_chunks += len(sub_chunks)
 
+    # Placeholder ↔ chunk validation (multimodal Part 0)
+    try:
+        validate_placeholder_chunk_map(chunk_id_to_placeholders)
+        indexed_ids = {pid for ids in chunk_id_to_placeholders.values() for pid in ids}
+        if manifest_placeholder_ids:
+            missing = manifest_placeholder_ids - indexed_ids
+            if missing:
+                print(
+                    f"Warning: {len(missing)} manifest placeholder(s) not in any indexed chunk "
+                    f"(e.g. excluded sections or intro): {sorted(missing)[:20]}"
+                    + (" ..." if len(missing) > 20 else "")
+                )
+            extra = indexed_ids - manifest_placeholder_ids
+            if extra:
+                print(
+                    f"Warning: placeholder id(s) in chunks but not in manifest: {sorted(extra)}"
+                )
+    except ValueError as e:
+        raise ValueError(f"Placeholder / chunk validation failed: {e}") from e
+
+    print(
+        "[build_index] Step 3/6: Saving placeholder map and page→chunk map...",
+        flush=True,
+    )
+    ph_out = artifacts_dir / f"{index_prefix}_chunk_placeholders.json"
+    with open(ph_out, "w", encoding="utf-8") as f:
+        json.dump(
+            {str(k): v for k, v in sorted(chunk_id_to_placeholders.items())},
+            f,
+            indent=2,
+        )
+    print(f"Saved chunk → placeholder map: {ph_out}")
+
     # Convert the sets to sorted lists for a clean, predictable output
     final_map = {}
     for page, id_set in page_to_chunk_ids.items():
@@ -173,8 +243,40 @@ def build_index(
     with open(output_file, "w") as f:
         json.dump(final_map, f, indent=2)
     print(f"Saved page to chunk ID map: {output_file}")
+    print(
+        f"[build_index]   → {len(all_chunks)} chunk(s) to embed; "
+        f"{len(chunk_id_to_placeholders)} chunk(s) with IMAGE_PLACEHOLDER tokens.",
+        flush=True,
+    )
+
+    # Optional: SigLIP / SigLIP2 visual FAISS (Method 1 indexing)
+    if build_siglip_visual_index:
+        print(
+            "[build_index] Step 4/6: SigLIP2 visual FAISS (image embeddings)...",
+            flush=True,
+        )
+        try:
+            run_siglip_visual_indexing(
+                markdown_file=markdown_file,
+                chunk_id_to_placeholders=chunk_id_to_placeholders,
+                artifacts_dir=artifacts_dir,
+                index_prefix=index_prefix,
+                manifest=manifest,
+                siglip_model=siglip_model,
+                siglip_batch_size=siglip_batch_size,
+                siglip_device=siglip_device,
+            )
+        except Exception as e:
+            print(f"ERROR: SigLIP visual indexing failed: {e}", file=sys.stderr)
+            raise
+    else:
+        print("[build_index] Step 4/6: Skipping SigLIP visual index (not enabled).", flush=True)
 
     # Step 2: Create embeddings for FAISS index
+    print(
+        "[build_index] Step 5/6: Text embeddings (GGUF) and text FAISS index...",
+        flush=True,
+    )
     print(f"Embedding {len(all_chunks):,} chunks with {pathlib.Path(embedding_model_path).stem} ...")
     embedder = SentenceTransformer(embedding_model_path)
 
@@ -210,6 +312,7 @@ def build_index(
     print(f"FAISS Index built successfully: {index_prefix}.faiss")
 
     # Step 4: Build BM25 index
+    print("[build_index] Step 6/6: BM25 index and writing chunk/source/meta pickles...", flush=True)
     print(f"Building BM25 index for {len(all_chunks):,} chunks...")
     tokenized_chunks = [preprocess_for_bm25(chunk) for chunk in all_chunks]
     bm25_index = BM25Okapi(tokenized_chunks)

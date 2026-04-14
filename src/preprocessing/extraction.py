@@ -1,11 +1,21 @@
 from pathlib import Path
 import re
 import json
-from typing import List, Dict
+import os
+from typing import List, Dict, Optional, Any, Tuple, Iterable
 import sys
+import yaml
 from docling.datamodel.pipeline_options import PdfPipelineOptions
 from docling.document_converter import DocumentConverter, PdfFormatOption, InputFormat
 from docling.backend.docling_parse_v2_backend import DoclingParseV2DocumentBackend
+from docling_core.types.doc import PictureItem
+from tqdm import tqdm
+
+from src.preprocessing.placeholders import format_placeholder
+
+# HTML-style comment Docling emits for figures in markdown export
+_IMAGE_COMMENT_RE = re.compile(r"<!--\s*image\s*-->", re.IGNORECASE)
+
 
 def extract_sections_from_markdown(
     file_path: str,
@@ -167,72 +177,308 @@ def extract_index_with_range_expansion(text_content):
     # Convert the dictionary to a nicely formatted JSON string
     return json.dumps(index_data, indent=2)
 
-def convert_and_save_with_page_numbers(input_file_path, output_file_path):
+
+def _gather_picture_items(doc: Any) -> List[Any]:
+    """PictureItem instances in document iteration order (matches <!-- image --> order in export)."""
+    return [
+        element
+        for element, _level in doc.iterate_items()
+        if isinstance(element, PictureItem)
+    ]
+
+
+def _passes_size_filter(
+    width: int,
+    height: int,
+    min_image_width: Optional[int],
+    min_image_height: Optional[int],
+) -> bool:
+    """If a minimum is set, that dimension must be >= threshold; None means no check."""
+    if min_image_width is not None and width < min_image_width:
+        return False
+    if min_image_height is not None and height < min_image_height:
+        return False
+    return True
+
+
+def _save_picture_items_and_replacements(
+    doc: Any,
+    assets_dir: Path,
+    *,
+    progress: bool,
+    min_image_width: Optional[int],
+    min_image_height: Optional[int],
+) -> Tuple[Dict[str, Dict[str, Any]], List[str], int]:
+    """
+    For each PictureItem in order, either save PNG + placeholder token or emit "" for skipped slots.
+
+    Returns:
+        placeholders manifest dict (keys are sequential ids among *kept* images only),
+        replacements: one string per PictureItem (IMAGE_PLACEHOLDER_n or ""), same length as pictures,
+        skipped_small: count of images dropped due to size filter.
+    """
+    assets_dir.mkdir(parents=True, exist_ok=True)
+    placeholders: Dict[str, Dict[str, Any]] = {}
+    pictures = _gather_picture_items(doc)
+    replacements: List[str] = [""] * len(pictures)
+    next_kept_id = 0
+    skipped_small = 0
+    skipped_none = 0
+
+    pic_iter: Iterable[Tuple[int, Any]] = enumerate(pictures)
+    if progress:
+        pic_iter = tqdm(
+            pic_iter,
+            desc="Extracting figure images",
+            unit="fig",
+            total=len(pictures),
+        )
+
+    for pic_index, element in pic_iter:
+        img = element.get_image(doc)
+        page_no: Optional[int] = None
+        if getattr(element, "prov", None) and len(element.prov) > 0:
+            page_no = element.prov[0].page_no
+
+        if img is None:
+            print(
+                f"Warning: PictureItem {pic_index} has no raster (page {page_no}); omitting.",
+                file=sys.stderr,
+            )
+            skipped_none += 1
+            replacements[pic_index] = ""
+            continue
+
+        w, h = img.size
+        if not _passes_size_filter(w, h, min_image_width, min_image_height):
+            skipped_small += 1
+            replacements[pic_index] = ""
+            continue
+
+        filename = f"placeholder_{next_kept_id}.png"
+        out_path = assets_dir / filename
+
+        try:
+            img.save(out_path, format="PNG")
+        except Exception as e:
+            print(f"Warning: failed to save {out_path}: {e}", file=sys.stderr)
+            replacements[pic_index] = ""
+            continue
+
+        rel = os.path.relpath(out_path, start=assets_dir.parent)
+        placeholders[str(next_kept_id)] = {
+            "path": rel.replace(os.sep, "/"),
+            "page": page_no,
+            "width": w,
+            "height": h,
+        }
+        replacements[pic_index] = format_placeholder(next_kept_id)
+        next_kept_id += 1
+
+    if skipped_small and (min_image_width or min_image_height):
+        print(
+            f"Skipped {skipped_small} figure(s) smaller than "
+            f"min width={min_image_width}, min height={min_image_height} (pixels).",
+            flush=True,
+        )
+
+    return placeholders, replacements, skipped_small
+
+
+def _apply_replacements_to_pages(
+    doc: Any,
+    num_pages: int,
+    replacements: List[str],
+    *,
+    progress: bool,
+) -> Tuple[str, int]:
+    """
+    Replace each <!-- image --> in page order, consuming replacements in parallel order.
+    Returns combined markdown and total count of <!-- image --> markers seen.
+    """
+    cursor = 0
+    markers_seen = 0
+
+    def _sub(_m: re.Match) -> str:
+        nonlocal cursor, markers_seen
+        markers_seen += 1
+        if cursor < len(replacements):
+            out = replacements[cursor]
+            cursor += 1
+            return out
+        return ""
+
+    final_parts: List[str] = []
+    page_iter = range(1, num_pages + 1)
+    if progress:
+        page_iter = tqdm(page_iter, desc="Rendering markdown pages", unit="page", total=num_pages)
+
+    for i in page_iter:
+        page_md = doc.export_to_markdown(page_no=i)
+        page_md = _IMAGE_COMMENT_RE.sub(_sub, page_md)
+        final_parts.append(page_md)
+        if i < num_pages:
+            final_parts.append(f"\n\n--- Page {i} ---\n\n")
+
+    return "".join(final_parts), markers_seen
+
+
+def convert_and_save_with_page_numbers(
+    input_file_path: str,
+    output_file_path: str,
+    *,
+    progress: bool = True,
+    min_image_width: Optional[int] = None,
+    min_image_height: Optional[int] = None,
+) -> Optional[Path]:
     """
     Converts a document to Markdown, iterating page by page
     to insert a custom footer with the page number after each page,
-    and saves the result to a file.
-    
+    saves figure PNGs and a manifest JSON, and writes IMAGE_PLACEHOLDER_<id>
+    tokens where Docling would emit <!-- image -->.
+
     Args:
-        input_file_path (str): The path to the source file (e.g., "/path/to/file.pdf").
-        output_file_path (str): The path to the destination .md file.
+        input_file_path: Path to the source PDF.
+        output_file_path: Destination .md path.
+        progress: If True, show tqdm progress for page export and figure extraction.
+        min_image_width: If set, drop figures with pixel width strictly below this (not saved, no placeholder).
+        min_image_height: If set, drop figures with pixel height strictly below this.
+
+    Returns:
+        Path to the manifest JSON, or None on failure.
     """
     
     source = Path(input_file_path)
     if not source.exists():
         print(f"Error: Input file not found at {input_file_path}", file=sys.stderr)
-        return
+        return None
 
-    # Disable OCR and table structure extraction for faster processing
+    out_path = Path(output_file_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+
     pipeline_options = PdfPipelineOptions()
     pipeline_options.do_ocr = False
     pipeline_options.do_table_structure = False
+    pipeline_options.images_scale = 2.0
+    pipeline_options.generate_page_images = True
+    pipeline_options.generate_picture_images = True
 
     converter = DocumentConverter(
-    format_options={
-            InputFormat.PDF: PdfFormatOption(pipeline_options=pipeline_options, backend=DoclingParseV2DocumentBackend)
+        format_options={
+            InputFormat.PDF: PdfFormatOption(
+                pipeline_options=pipeline_options,
+                backend=DoclingParseV2DocumentBackend,
+            )
         }
     )
     
     try:
-        # Convert the entire document once
+        if progress:
+            print("Converting PDF with Docling...", flush=True)
         result = converter.convert(source)
     except Exception as e:
         print(f"Error during conversion: {e}", file=sys.stderr)
-        return
+        return None
         
     doc = result.document
 
+    assets_dir = out_path.parent / f"{source.stem}_assets"
+    manifest_path = out_path.parent / f"{source.stem}_images.json"
+
+    placeholders, replacements, skipped_small = _save_picture_items_and_replacements(
+        doc,
+        assets_dir,
+        progress=progress,
+        min_image_width=min_image_width,
+        min_image_height=min_image_height,
+    )
     num_pages = len(doc.pages)
-    
-    # Extract markdown and append page number footer except for the last page
-    final_text = "".join(
-        doc.export_to_markdown(page_no=i) + (f"\n\n--- Page {i} ---\n\n" if i < num_pages else "")
-        for i in range(1, num_pages + 1)
+    num_pictures = len(replacements)
+
+    final_text, markers_seen = _apply_replacements_to_pages(
+        doc,
+        num_pages,
+        replacements,
+        progress=progress,
     )
 
-    # Write the combined markdown string to the output file
+    if markers_seen != num_pictures:
+        print(
+            f"Warning: markdown had {markers_seen} <!-- image --> markers but "
+            f"document has {num_pictures} PictureItem(s) — ordering may not match.",
+            file=sys.stderr,
+        )
+
     try:
-        with open(output_file_path, "w", encoding="utf-8") as f:
+        with open(out_path, "w", encoding="utf-8") as f:
             f.write(final_text)
-        print(f"Successfully converted and saved to {output_file_path}")
+        print(f"Successfully converted and saved to {out_path}")
     except Exception as e:
-        print(f"Error writing to file {output_file_path}: {e}", file=sys.stderr)
+        print(f"Error writing to file {out_path}: {e}", file=sys.stderr)
+        return None
+
+    manifest: Dict[str, Any] = {
+        "source_pdf": str(source.resolve()),
+        "markdown_out": str(out_path.resolve()),
+        "assets_dir": str(assets_dir.resolve()),
+        "placeholders": placeholders,
+        "min_image_width": min_image_width,
+        "min_image_height": min_image_height,
+        "skipped_small_count": skipped_small,
+    }
+    try:
+        with open(manifest_path, "w", encoding="utf-8") as f:
+            json.dump(manifest, f, indent=2, ensure_ascii=False)
+        print(f"Wrote image manifest: {manifest_path}")
+    except Exception as e:
+        print(f"Error writing manifest {manifest_path}: {e}", file=sys.stderr)
+        return None
+
+    return manifest_path
+
+
+def _optional_int_from_cfg(value: Any) -> Optional[int]:
+    """Positive integer from YAML config value, or None."""
+    if value is None:
+        return None
+    try:
+        v = int(value)
+        return v if v > 0 else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _read_extraction_thresholds_from_config(project_root: Path) -> Tuple[Optional[int], Optional[int]]:
+    """
+    Read image size filters from config/config.yaml.
+    Returns (min_image_width, min_image_height), each Optional[int].
+    """
+    config_path = project_root / "config" / "config.yaml"
+    if not config_path.is_file():
+        return None, None
+    try:
+        with open(config_path, "r", encoding="utf-8") as f:
+            cfg = yaml.safe_load(f) or {}
+    except Exception as e:
+        print(f"Warning: failed to read {config_path}: {e}", file=sys.stderr)
+        return None, None
+    return (
+        _optional_int_from_cfg(cfg.get("min_image_width")),
+        _optional_int_from_cfg(cfg.get("min_image_height")),
+    )
 
 
 def preprocess_extracted_section(text: str) -> str:
     """
     Cleans a raw textbook section to prepare it for chunking.
 
-    Args:
-        text: The raw text of the section.
-
-    Returns:
-        str: The cleaned text.
+    Preserves IMAGE_PLACEHOLDER_<id> tokens for multimodal indexing.
     """
-    # Replaces all newline and image tag occurences with single spaces
+    # Replaces newlines with single spaces
     text = text.replace('\n', ' ')
+    # Legacy docling markers (replaced at conversion time when using new pipeline)
     text = text.replace('<!-- image -->', ' ')
+    text = re.sub(_IMAGE_COMMENT_RE, ' ', text)
 
     # Removes bold formatting markers (**)
     text = text.replace('**', '')
@@ -243,9 +489,10 @@ def preprocess_extracted_section(text: str) -> str:
     return cleaned_text
 
 
-def main():
+def main(project_root: Optional[Path] = None):
     # Returns all pdf files under data/chapters/
-    project_root = Path(__file__).resolve().parent.parent.parent
+    if project_root is None:
+        project_root = Path(__file__).resolve().parent.parent.parent
     chapters_dir = project_root / "data/chapters"
     pdfs = sorted(chapters_dir.glob("*.pdf"))
 
@@ -254,6 +501,13 @@ def main():
         print("ERROR: No PDFs found in data/chapters/. Please copy a PDF there first.", file=sys.stderr)
         sys.exit(1)
 
+    min_w, min_h = _read_extraction_thresholds_from_config(project_root)
+
+    print(
+        f"Image size filters: min_image_width={min_w}, min_image_height={min_h} (config.yaml).",
+        flush=True,
+    )
+
     # Convert each PDF to Markdown
     markdown_files = []
     for pdf_path in pdfs:
@@ -261,7 +515,13 @@ def main():
         output_md = Path("data") / f"{pdf_name}--extracted_markdown.md"
 
         print(f"Converting '{pdf_path}' to '{output_md}'...")
-        convert_and_save_with_page_numbers(str(pdf_path), str(output_md))
+        convert_and_save_with_page_numbers(
+            str(pdf_path),
+            str(output_md),
+            progress=True,
+            min_image_width=min_w,
+            min_image_height=min_h,
+        )
 
         markdown_files.append(output_md)
 

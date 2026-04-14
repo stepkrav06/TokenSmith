@@ -14,6 +14,7 @@ from rich.markdown import Markdown
 from src.config import RAGConfig
 from src.generator import answer, double_answer, dedupe_generated_text
 from src.index_builder import build_index
+from src.preprocessing.siglip_visual_index import DEFAULT_SIGLIP_MODEL_PATH
 from src.instrumentation.logging import get_logger
 from src.ranking.ranker import EnsembleRanker
 from src.preprocessing.chunking import DocumentChunker
@@ -74,6 +75,10 @@ def run_index_mode(args: argparse.Namespace, cfg: RAGConfig):
         index_prefix=args.index_prefix,
         use_multiprocessing=args.multiproc_indexing,
         use_headings=args.embed_with_headings,
+        build_siglip_visual_index=cfg.build_siglip_visual_index,
+        siglip_model=cfg.siglip_model,
+        siglip_batch_size=cfg.siglip_batch_size,
+        siglip_device=cfg.siglip_device,
     )
 
 def use_indexed_chunks(question: str, chunks: list) -> list:
